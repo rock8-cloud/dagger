@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"runtime"
@@ -362,6 +363,56 @@ func addDefaultEnvvar(env []string, k, v string) []string {
 	return append(env, k+"="+v)
 }
 
+const maxExecErrorOutputBytes = 100 * 1024
+
+type tailWriter struct {
+	buf []byte
+	max int
+}
+
+func newTailWriter(max int) *tailWriter {
+	return &tailWriter{max: max}
+}
+
+func (t *tailWriter) Write(p []byte) (n int, err error) {
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = t.buf[len(t.buf)-t.max:]
+	}
+	return len(p), nil
+}
+
+func (t *tailWriter) Bytes() []byte {
+	return t.buf
+}
+
+type teeWriteCloser struct {
+	inner io.WriteCloser
+	tee   io.Writer
+}
+
+func (t *teeWriteCloser) Write(p []byte) (n int, err error) {
+	n, err = t.inner.Write(p)
+	if err != nil {
+		return n, err
+	}
+	t.tee.Write(p)
+	return n, nil
+}
+
+func (t *teeWriteCloser) Close() error {
+	return t.inner.Close()
+}
+
+func truncateOutput(b []byte, maxLen int) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) <= maxLen {
+		return s
+	}
+	skipped := len(s) - maxLen
+	return fmt.Sprintf("(+%d bytes)... %s", skipped, s[skipped:])
+}
+
 func (e *ExecOp) Exec(ctx context.Context, g session.Group, inputs []solver.Result) (results []solver.Result, err error) {
 	trace.SpanFromContext(ctx).AddEvent("ExecOp started")
 
@@ -490,6 +541,11 @@ func (e *ExecOp) Exec(ctx context.Context, g session.Group, inputs []solver.Resu
 		}
 	}()
 
+	stdoutTail := newTailWriter(maxExecErrorOutputBytes)
+	stderrTail := newTailWriter(maxExecErrorOutputBytes)
+	stdout = &teeWriteCloser{inner: stdout, tee: stdoutTail}
+	stderr = &teeWriteCloser{inner: stderr, tee: stderrTail}
+
 	rec, execErr := e.exec.Run(ctx, "", p.Root, p.Mounts, executor.ProcessInfo{
 		Meta:   meta,
 		Stdin:  nil,
@@ -511,7 +567,18 @@ func (e *ExecOp) Exec(ctx context.Context, g session.Group, inputs []solver.Resu
 		p.OutputRefs[i].Ref = nil
 	}
 	e.rec = rec
-	return results, errors.Wrapf(execErr, "process %q did not complete successfully", strings.Join(e.op.Meta.Args, " "))
+
+	if execErr != nil {
+		errMsg := fmt.Sprintf("process %q did not complete successfully", strings.Join(e.op.Meta.Args, " "))
+		if b := stderrTail.Bytes(); len(b) > 0 {
+			errMsg += fmt.Sprintf(" [stderr: %s]", truncateOutput(b, 4000))
+		}
+		if b := stdoutTail.Bytes(); len(b) > 0 {
+			errMsg += fmt.Sprintf(" [stdout: %s]", truncateOutput(b, 4000))
+		}
+		return results, errors.Wrapf(execErr, "%s", errMsg)
+	}
+	return results, nil
 }
 
 func proxyEnvList(p *pb.ProxyEnv) []string {
